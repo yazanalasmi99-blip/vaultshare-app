@@ -1,9 +1,10 @@
+from collections import defaultdict
 from contextlib import asynccontextmanager
 import hashlib
 import hmac
 import os
-import re
 import secrets
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
@@ -12,6 +13,8 @@ from fastapi import Cookie, FastAPI, HTTPException, Request, Response
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 import psycopg
+
+from app.classifier import SensitivityClassifier
 
 DATABASE_URL = os.getenv("DATABASE_URL")
 SESSION_SECRET = os.getenv("SESSION_SECRET", secrets.token_urlsafe(32))
@@ -23,6 +26,22 @@ if not raw_key:
 fernet = Fernet(raw_key.encode())
 
 COOKIE_NAME = "vaultshare_session"
+classifier = SensitivityClassifier()
+
+_rate_buckets: dict[str, list[float]] = defaultdict(list)
+RATE_LIMIT_MAX = 30
+RATE_LIMIT_WINDOW_SEC = 60.0
+
+
+def check_rate_limit(request: Request, bucket: str) -> None:
+    client_ip = request.client.host if request.client else "unknown"
+    now = time.monotonic()
+    key = f"{bucket}:{client_ip}"
+    timestamps = [t for t in _rate_buckets[key] if now - t < RATE_LIMIT_WINDOW_SEC]
+    if len(timestamps) >= RATE_LIMIT_MAX:
+        raise HTTPException(status_code=429, detail="Too many requests")
+    timestamps.append(now)
+    _rate_buckets[key] = timestamps
 
 
 def get_conn():
@@ -74,24 +93,6 @@ def log_audit(cur, event_type: str, token_hash: Optional[str], actor_user_id: Op
         """,
         (event_type, token_hash, actor_user_id),
     )
-
-
-def classify_text(text: str) -> dict:
-    patterns = [
-        r"(AKIA|AIza|sk-[A-Za-z0-9]{10,}|ghp_[A-Za-z0-9]{10,})",
-        r"(password|passwd|secret|api[_-]?key|token|bearer)\s*[:=]",
-        r"(postgres|mysql|mongodb|redis)://",
-    ]
-    matched = any(re.search(p, text, re.IGNORECASE) for p in patterns)
-    if matched:
-        return {
-            "label": "credential",
-            "advisory": "Looks like a credential. Consider a shorter expiry (e.g. 10-60 minutes).",
-        }
-    return {
-        "label": "ordinary",
-        "advisory": "No obvious credential pattern detected.",
-    }
 
 
 @asynccontextmanager
@@ -223,7 +224,7 @@ def login(payload: AuthRequest, response: Response):
 
 @app.post("/api/classify")
 def classify(payload: ClassifyRequest):
-    return classify_text(payload.text)
+    return classifier.predict(payload.text)
 
 
 @app.get("/n/{token}", response_class=HTMLResponse)
@@ -251,15 +252,17 @@ def reveal_page(token: str):
 
 @app.post("/api/notes")
 def create_note(
+    request: Request,
     payload: CreateNoteRequest,
     vaultshare_session: Optional[str] = Cookie(default=None),
 ):
+    check_rate_limit(request, "notes")
     owner_id = parse_session(vaultshare_session)
     token = secrets.token_urlsafe(24)
     token_hash = hashlib.sha256(token.encode()).hexdigest()
     ciphertext = fernet.encrypt(payload.secret.encode()).decode()
     expires_at = datetime.now(timezone.utc) + timedelta(minutes=payload.expires_in_minutes)
-    advice = classify_text(payload.secret)
+    advice = classifier.predict(payload.secret)
 
     with get_conn() as conn:
         with conn.cursor() as cur:
@@ -320,7 +323,8 @@ def revoke_note(
 
 
 @app.post("/api/notes/{token}/reveal")
-def reveal_note(token: str):
+def reveal_note(request: Request, token: str):
+    check_rate_limit(request, "reveal")
     token_hash = hashlib.sha256(token.encode()).hexdigest()
     now = datetime.now(timezone.utc)
 
