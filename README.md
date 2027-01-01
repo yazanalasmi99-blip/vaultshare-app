@@ -1,6 +1,6 @@
 # VaultShare
 
-خدمة ويب لمشاركة الملاحظات السرية عبر رابط يُكشف مرة واحدة ثم يُستهلك تلقائياً، مع Envelope encryption، ومصنّف حساسية استشاري، وسجل تدقيق بدون نص صريح.
+خدمة ويب لمشاركة الملاحظات السرية عبر رابط يُكشف مرة واحدة ثم يُستهلك تلقائياً، مع تشفير Envelope Encryption، ومصنّف حساسية استشاري، وسجل تدقيق بدون نص صريح.
 
 - **Live Deployment:** `https://vaultshare-app.onrender.com`
 - **Database:** Neon PostgreSQL
@@ -22,6 +22,7 @@
 - **Tokens:** توليد رموز عشوائية آمنة وتخزين `token_hash` (SHA-256) فقط دون حفظ الرمز الخام.
 - **What the server cannot see/store:** لا توجد أعمدة plaintext للملاحظات في قاعدة البيانات، ولا تُسجّل الأسرار في الـ logs.
 - **Key Rotation & Backup:** فقدان `MASTER_KEY` يجعل الملاحظات غير قابلة لفك التشفير؛ يجب حفظه في متغيرات البيئة وتوثيق النسخ الاحتياطي وإعادة التغليف.
+
 ## 2. Architecture
 
 ### Components
@@ -38,3 +39,21 @@
 1. المستلم يفتح الرابط (`GET`) -> تظهر صفحة فيها زر **Reveal** (لمنع استهلاك الرابط بواسطة معاينات تطبيقات المراسلة).
 2. المستلم يضغط **Reveal** (`POST`) -> معاملة واحدة في PostgreSQL تستخدم قفلاً/تحديثاً ذرياً (`SELECT ... FOR UPDATE` أو `UPDATE ... WHERE consumed_at IS NULL RETURNING`) مع مقارنة صلاحية الانتهاء بـ UTC على الخادم.
 3. الطلب الأول ينجح (`200`) ويعيد السر مرة واحدة؛ أي طلب متزامن أو لاحق يحصل على استجابة موحدة لرابط غير صالح/مستهلك/منتهي.
+
+## 3. API Overview
+- `POST /api/notes`: إنشاء ملاحظة مشفرة مع صلاحية (من 10 دقائق إلى 7 أيام) ورمز مرور اختياري.
+- `GET /notes/{token}`: صفحة الكشف ذات الخطوتين (زر Reveal).
+- `POST /api/notes/{token}/reveal`: تنفيذ الكشف الذري لمرة واحدة مع استجابة موحدة للرابط غير الصالح أو المستهلك أو المنتهي.
+- `POST /api/classify`: تصنيف استشاري لحساسية النص دون تسجيله.
+- نقاط إدارة/إلغاء الملاحظات للمالك (مع التحقق من الملكية وCSRF tokens).
+  ## 4. Deployment & Verification
+
+### Environment Variables (Render)
+- `DATABASE_URL` (Neon PostgreSQL connection string)
+- `MASTER_KEY` (Master key for envelope encryption / data-key wrapping)
+- `SESSION_SECRET` (Session signing secret)
+
+### Migrations & Restart Verification
+```bash
+alembic upgrade head
+uvicorn app.main:app --host 0.0.0.0 --port $PORT
