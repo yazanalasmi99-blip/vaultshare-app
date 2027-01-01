@@ -57,3 +57,9 @@
 ```bash
 alembic upgrade head
 uvicorn app.main:app --host 0.0.0.0 --port $PORT
+```
+## Database Migrations (Alembic)
+
+- Initial schema migration is in `alembic/versions/0001_initial_schema.py` (with `alembic.ini` and `alembic/env.py`).
+- Core tables (`users`, `notes`, `audit_events`) already exist in Neon PostgreSQL, so Render starts with `uvicorn app.main:app --host 0.0.0.0 --port $PORT`.
+- On a fresh database, run `alembic upgrade head`. To sync an existing database without recreating tables, run `alembic stamp head`.
