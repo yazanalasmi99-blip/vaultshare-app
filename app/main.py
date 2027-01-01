@@ -1,3 +1,4 @@
+from contextlib import asynccontextmanager
 import hashlib
 import os
 import secrets
@@ -6,15 +7,40 @@ from datetime import datetime, timedelta, timezone
 from cryptography.fernet import Fernet
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
+import psycopg
 
-app = FastAPI(title="VaultShare MVP")
-
+DATABASE_URL = os.getenv("DATABASE_URL")
 raw_key = os.getenv("MASTER_KEY")
 if not raw_key:
     raw_key = Fernet.generate_key().decode()
 fernet = Fernet(raw_key.encode())
 
-NOTES_STORE: dict[str, dict] = {}
+
+def get_conn():
+    if not DATABASE_URL:
+        raise RuntimeError("DATABASE_URL is not configured")
+    return psycopg.connect(DATABASE_URL)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS notes (
+                    token_hash TEXT PRIMARY KEY,
+                    ciphertext TEXT NOT NULL,
+                    expires_at TIMESTAMPTZ NOT NULL,
+                    consumed BOOLEAN NOT NULL DEFAULT FALSE
+                )
+                """
+            )
+        conn.commit()
+    yield
+
+
+app = FastAPI(title="VaultShare MVP", lifespan=lifespan)
 
 
 class CreateNoteRequest(BaseModel):
@@ -34,11 +60,17 @@ def create_note(payload: CreateNoteRequest):
     ciphertext = fernet.encrypt(payload.secret.encode()).decode()
     expires_at = datetime.now(timezone.utc) + timedelta(minutes=payload.expires_in_minutes)
 
-    NOTES_STORE[token_hash] = {
-        "ciphertext": ciphertext,
-        "expires_at": expires_at,
-        "consumed": False,
-    }
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO notes (token_hash, ciphertext, expires_at, consumed)
+                VALUES (%s, %s, %s, FALSE)
+                """,
+                (token_hash, ciphertext, expires_at),
+            )
+        conn.commit()
+
     return {
         "token": token,
         "reveal_endpoint": f"/api/notes/{token}/reveal",
@@ -49,15 +81,37 @@ def create_note(payload: CreateNoteRequest):
 @app.post("/api/notes/{token}/reveal")
 def reveal_note(token: str):
     token_hash = hashlib.sha256(token.encode()).hexdigest()
-    note = NOTES_STORE.get(token_hash)
+    now = datetime.now(timezone.utc)
 
-    if not note or note["consumed"]:
-        raise HTTPException(status_code=404, detail="Invalid, expired, or already used link.")
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT ciphertext, expires_at, consumed
+                FROM notes
+                WHERE token_hash = %s
+                FOR UPDATE
+                """,
+                (token_hash,),
+            )
+            row = cur.fetchone()
+            if not row:
+                raise HTTPException(status_code=404, detail="Invalid, expired, or already used link")
 
-    if datetime.now(timezone.utc) > note["expires_at"]:
-        note["consumed"] = True
-        raise HTTPException(status_code=404, detail="Invalid, expired, or already used link.")
+            ciphertext, expires_at, consumed = row
+            if consumed or now > expires_at:
+                cur.execute(
+                    "UPDATE notes SET consumed = TRUE WHERE token_hash = %s",
+                    (token_hash,),
+                )
+                conn.commit()
+                raise HTTPException(status_code=404, detail="Invalid, expired, or already used link")
 
-    note["consumed"] = True
-    plaintext = fernet.decrypt(note["ciphertext"].encode()).decode()
+            cur.execute(
+                "UPDATE notes SET consumed = TRUE WHERE token_hash = %s",
+                (token_hash,),
+            )
+        conn.commit()
+
+    plaintext = fernet.decrypt(ciphertext.encode()).decode()
     return {"secret": plaintext}
