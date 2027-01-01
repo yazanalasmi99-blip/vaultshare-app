@@ -22,3 +22,19 @@
 - **Tokens:** توليد رموز عشوائية آمنة وتخزين `token_hash` (SHA-256) فقط دون حفظ الرمز الخام.
 - **What the server cannot see/store:** لا توجد أعمدة plaintext للملاحظات في قاعدة البيانات، ولا تُسجّل الأسرار في الـ logs.
 - **Key Rotation & Backup:** فقدان `MASTER_KEY` يجعل الملاحظات غير قابلة لفك التشفير؛ يجب حفظه في متغيرات البيئة وتوثيق النسخ الاحتياطي وإعادة التغليف.
+## 2. Architecture
+
+### Components
+- **Backend:** FastAPI + Jinja2
+- **Data Layer:** SQLAlchemy + Alembic + Neon PostgreSQL
+- **AI Advisor:** مصنّف استشاري (character n-gram TF-IDF + Logistic Regression مقارنةً بـ regex baseline) لتنبيه المرسل واقتراح مدة انتهاء أقصر دون حظر الإرسال أو تسجيل النص
+
+### ERD (Conceptual)
+- `users`: `id`, credentials/password hash, timestamps
+- `notes`: `id`, `owner_id` (FK -> `users.id`), `token_hash`, `ciphertext`, `wrapped_key`, `key_id`, `expires_at`, `consumed_at`, `revoked_at`
+- `audit_events`: `id`, `actor_id`/`owner_id`, `note_id`, `event_type`, `created_at` (no plaintext)
+
+### Two-Step Redemption Sequence
+1. المستلم يفتح الرابط (`GET`) -> تظهر صفحة فيها زر **Reveal** (لمنع استهلاك الرابط بواسطة معاينات تطبيقات المراسلة).
+2. المستلم يضغط **Reveal** (`POST`) -> معاملة واحدة في PostgreSQL تستخدم قفلاً/تحديثاً ذرياً (`SELECT ... FOR UPDATE` أو `UPDATE ... WHERE consumed_at IS NULL RETURNING`) مع مقارنة صلاحية الانتهاء بـ UTC على الخادم.
+3. الطلب الأول ينجح (`200`) ويعيد السر مرة واحدة؛ أي طلب متزامن أو لاحق يحصل على استجابة موحدة لرابط غير صالح/مستهلك/منتهي.
