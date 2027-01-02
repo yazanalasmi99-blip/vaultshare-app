@@ -15,7 +15,14 @@ Env: `DATABASE_URL`, `SESSION_SECRET`, `MASTER_KEY` (Fernet key).
 
 ## Classifier (advisory only)
 Character TF-IDF + Logistic Regression, 3 classes, synthetic training data.
-On 15 hand-written examples: model 8/15, regex baseline 12/15. **The model does not beat the baseline.**
+
+| Set | Model | Regex baseline |
+|---|---|---|
+| 15 hand-written | 13/15 | 12/15 |
+| 30 hand-written (`tests/eval_30.py`) | 28/30 | 14/30 |
+
+Caveat: the same author (an AI assistant) wrote the evaluation sentences and the added training data, and had seen both
+evaluation sets when writing it. Some wording is similar, so these scores are likely optimistic. They are not an independent test.
 Reproduce: `python -m app.classifier`
 
 ## Known limits

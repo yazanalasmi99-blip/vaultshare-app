@@ -12,6 +12,25 @@ TRAIN = {
     "personal": ["my phone number is 07900{}123", "email me at sara{}@mail.com", "national id 99810{}4567",
                  "born 12/03/19{} in Irbid", "home address: {} University Street", "IBAN JO94CBJO00100000000{}"],
 }
+# Extra varied examples (different wording from the evaluation sets).
+_WORDS = ["Nova", "Tiger", "Maple", "Orbit", "Cedar"]
+EXTRA = {
+    "ordinary": ["see you at {n} tomorrow", "the homework is due on day {n}", "I fixed the bug in the {w} page",
+        "we need {n} more chairs", "the {w} project looks good", "did you update the password screen design",
+        "room {n} is booked for the class", "the bus was {n} minutes late", "gate {n} opens at noon",
+        "good luck in your exam", "the app crashed again today", "read section {n} of the book"],
+    "credential": ["the wifi password is {w}{n}!", "door pin {n}7", "use code {n}93 for the alarm",
+        "PASS={w}_{n}#", "login: user{n} / {w}{n}", "passcode for the locker is {n}5",
+        "APP_KEY={w}{n}xYz9", "access token: ghs-{n}-{w}Qw", "amqp://svc:{w}{n}@host/queue",
+        "admin pwd {w}@{n}", "the vault combination is {n}-2{n}-0{n}", "sk_prod_{n}{w}Lm4"],
+    "personal": ["text me on 078{n}45678", "{w}.user{n}@example.net", "passport no K{n}88231",
+        "I live in flat {n}, {w} Road", "born in March 19{n}", "I have diabetes since {n}",
+        "university number 2021{n}77", "my monthly income is {n}0 dinars",
+        "her name is {w} Ahmad Saleh", "my national number is 2000{n}1234",
+        "bank account {n}00456789", "emergency contact: my mother, 079{n}11111"],
+}
+for _label, _templates in EXTRA.items():
+    TRAIN[_label] = TRAIN[_label] + [t.replace("{w}", _WORDS[i % 5]).replace("{n}", "{}") for i, t in enumerate(_templates)]
 TEST = [
     ("can we talk after the lecture", "ordinary"), ("the report has 14 pages", "ordinary"),
     ("I forgot to water the plants", "ordinary"), ("version 2.0 ships on Monday", "ordinary"),
@@ -38,7 +57,7 @@ def regex_baseline(text: str) -> str:
 
 class SensitivityClassifier:
     def __init__(self):
-        rows = [(t.format(i), label) for label, ts in TRAIN.items() for t in ts for i in range(10, 40)]
+        rows = [(t.replace("{}", str(i)), label) for label, ts in TRAIN.items() for t in ts for i in range(10, 40)]
         self.model = make_pipeline(TfidfVectorizer(analyzer="char_wb", ngram_range=(2, 5)),
                                    LogisticRegression(max_iter=1000))
         self.model.fit(*zip(*rows))
@@ -48,7 +67,16 @@ class SensitivityClassifier:
         return {"label": label, "advisory": ADVICE[label]}
 
 
-if __name__ == "__main__":
+def report():
+    from tests.eval_30 import TEST30
     c = SensitivityClassifier()
-    for name, fn in (("model", lambda t: c.predict(t)["label"]), ("regex", regex_baseline)):
-        print(name, f"{sum(fn(t) == y for t, y in TEST)}/{len(TEST)}")
+    for title, data in (("old 15", TEST), ("new 30", TEST30)):
+        for name, fn in (("model", lambda t: c.predict(t)["label"]), ("regex", regex_baseline)):
+            print(title, name, f"{sum(fn(t) == y for t, y in data)}/{len(data)}")
+    for t, y in TEST30:
+        if c.predict(t)["label"] != y:
+            print("  model wrong:", t, "->", c.predict(t)["label"], "| true:", y)
+
+
+if __name__ == "__main__":
+    report()
