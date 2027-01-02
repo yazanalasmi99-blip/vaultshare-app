@@ -1,362 +1,220 @@
+import hashlib, hmac, os, secrets, time
 from collections import defaultdict
-from contextlib import asynccontextmanager
-import hashlib
-import hmac
-import os
-import secrets
-import time
 from datetime import datetime, timedelta, timezone
-from typing import Optional
+from pathlib import Path
 
-from cryptography.fernet import Fernet
-from fastapi import Cookie, FastAPI, HTTPException, Request, Response
-from fastapi.responses import HTMLResponse
-from pydantic import BaseModel, Field
 import psycopg
+from cryptography.fernet import Fernet
+from fastapi import Depends, FastAPI, HTTPException, Request, Response
+from fastapi.responses import FileResponse
+from pydantic import BaseModel, Field
 
 from app.classifier import SensitivityClassifier
 
-DATABASE_URL = os.getenv("DATABASE_URL")
-SESSION_SECRET = os.getenv("SESSION_SECRET", secrets.token_urlsafe(32))
-
-MASTER_KEY_ID = os.getenv("MASTER_KEY_ID", "v1")
-raw_key = os.getenv("MASTER_KEY")
-if not raw_key:
-    raw_key = Fernet.generate_key().decode()
-fernet = Fernet(raw_key.encode())
-
-COOKIE_NAME = "vaultshare_session"
+# Fail at startup if a secret is missing: a random key would silently lose notes.
+DATABASE_URL = os.environ["DATABASE_URL"]
+SESSION_SECRET = os.environ["SESSION_SECRET"].encode()
+KEY_ID = os.getenv("MASTER_KEY_ID", "v1")
+master = Fernet(os.environ["MASTER_KEY"].encode())
 classifier = SensitivityClassifier()
-
-_rate_buckets: dict[str, list[float]] = defaultdict(list)
-RATE_LIMIT_MAX = 30
-RATE_LIMIT_WINDOW_SEC = 60.0
-
-
-def check_rate_limit(request: Request, bucket: str) -> None:
-    client_ip = request.client.host if request.client else "unknown"
-    now = time.monotonic()
-    key = f"{bucket}:{client_ip}"
-    timestamps = [t for t in _rate_buckets[key] if now - t < RATE_LIMIT_WINDOW_SEC]
-    if len(timestamps) >= RATE_LIMIT_MAX:
-        raise HTTPException(status_code=429, detail="Too many requests")
-    timestamps.append(now)
-    _rate_buckets[key] = timestamps
+app = FastAPI(title="VaultShare", docs_url=None, redoc_url=None)
+STATIC = Path(__file__).parent / "static"
+GONE = "Invalid, expired, or already used link"
+hits: dict = defaultdict(list)
 
 
-def get_conn():
-    if not DATABASE_URL:
-        raise RuntimeError("DATABASE_URL is not configured")
+def db():
     return psycopg.connect(DATABASE_URL)
 
 
-def hash_password(password: str) -> str:
-    salt = secrets.token_hex(16)
-    digest = hashlib.scrypt(password.encode(), salt=salt.encode(), n=16384, r=8, p=1).hex()
-    return f"scrypt${salt}${digest}"
+def limit(request: Request):
+    key = (request.client.host if request.client else "?", request.url.path)
+    now = time.monotonic()
+    hits[key] = [t for t in hits[key] if now - t < 60]
+    if len(hits[key]) >= 20:
+        raise HTTPException(429, "Too many requests")
+    hits[key].append(now)
 
 
-def verify_password(password: str, stored: str) -> bool:
+def mac(value: str) -> str:
+    return hmac.new(SESSION_SECRET, value.encode(), hashlib.sha256).hexdigest()
+
+
+def scrypt(password: str, salt: str | None = None) -> str:
+    salt = salt or secrets.token_hex(16)
+    return salt + "$" + hashlib.scrypt(password.encode(), salt=salt.encode(), n=16384, r=8, p=1).hex()
+
+
+def check(password: str, stored: str) -> bool:
+    return hmac.compare_digest(scrypt(password, stored.split("$")[0]), stored)
+
+
+def current_user(request: Request) -> int:
     try:
-        scheme, salt, digest = stored.split("$", 2)
-        if scheme != "scrypt":
-            return False
-        calc = hashlib.scrypt(password.encode(), salt=salt.encode(), n=16384, r=8, p=1).hex()
-        return hmac.compare_digest(calc, digest)
-    except Exception:
-        return False
+        uid, exp, sig = request.cookies["session"].split(".")
+        if hmac.compare_digest(sig, mac(f"{uid}.{exp}")) and int(exp) > time.time():
+            return int(uid)
+    except (KeyError, ValueError, TypeError):
+        pass
+    raise HTTPException(401, "Login required")
 
 
-def sign_session(user_id: int) -> str:
-    payload = str(user_id).encode()
-    sig = hmac.new(SESSION_SECRET.encode(), payload, hashlib.sha256).hexdigest()
-    return f"{user_id}.{sig}"
+def csrf_user(request: Request, uid: int = Depends(current_user)) -> int:
+    expected = mac("csrf" + request.cookies["session"])
+    if not hmac.compare_digest(request.headers.get("x-csrf-token", "").encode(), expected.encode()):
+        raise HTTPException(403, "Bad CSRF token")
+    return uid
 
 
-def parse_session(cookie_val: Optional[str]) -> Optional[int]:
-    if not cookie_val or "." not in cookie_val:
-        return None
-    user_part, sig = cookie_val.split(".", 1)
-    if not user_part.isdigit():
-        return None
-    expected = hmac.new(SESSION_SECRET.encode(), user_part.encode(), hashlib.sha256).hexdigest()
-    if not hmac.compare_digest(sig, expected):
-        return None
-    return int(user_part)
+def start_session(response: Response, uid: int) -> dict:
+    value = f"{uid}.{int(time.time()) + 86400}"
+    cookie = f"{value}.{mac(value)}"
+    response.set_cookie("session", cookie, httponly=True, secure=True, samesite="strict", max_age=86400)
+    return {"csrf": mac("csrf" + cookie)}
 
 
-def log_audit(cur, event_type: str, token_hash: Optional[str], actor_user_id: Optional[int]):
-    cur.execute(
-        """
-        INSERT INTO audit_events (event_type, token_hash, actor_user_id)
-        VALUES (%s, %s, %s)
-        """,
-        (event_type, token_hash, actor_user_id),
-    )
-
-
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    with get_conn() as conn:
-        with conn.cursor() as cur:
-            cur.execute(
-                """
-                CREATE TABLE IF NOT EXISTS users (
-                    id SERIAL PRIMARY KEY,
-                    email TEXT UNIQUE NOT NULL,
-                    password_hash TEXT NOT NULL,
-                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-                )
-                """
-            )
-            cur.execute(
-                """
-                CREATE TABLE IF NOT EXISTS notes (
-                    token_hash TEXT PRIMARY KEY,
-                    ciphertext TEXT NOT NULL,
-                    expires_at TIMESTAMPTZ NOT NULL,
-                    consumed BOOLEAN NOT NULL DEFAULT FALSE
-                )
-                """
-            )
-            cur.execute("ALTER TABLE notes ADD COLUMN IF NOT EXISTS owner_id INTEGER REFERENCES users(id)")
-            cur.execute("ALTER TABLE notes ADD COLUMN IF NOT EXISTS key_id TEXT NOT NULL DEFAULT 'v1'")
-            cur.execute("ALTER TABLE notes ADD COLUMN IF NOT EXISTS consumed_at TIMESTAMPTZ")
-            cur.execute("ALTER TABLE notes ADD COLUMN IF NOT EXISTS revoked_at TIMESTAMPTZ")
-            cur.execute(
-                """
-                CREATE TABLE IF NOT EXISTS audit_events (
-                    id BIGSERIAL PRIMARY KEY,
-                    event_type TEXT NOT NULL,
-                    token_hash TEXT,
-                    actor_user_id INTEGER REFERENCES users(id),
-                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-                )
-                """
-            )
-        conn.commit()
-    yield
-
-
-app = FastAPI(title="VaultShare", lifespan=lifespan)
+def audit(cur, event, note_id=None, actor=None):
+    cur.execute("INSERT INTO audit_log (event, note_id, actor_id) VALUES (%s,%s,%s)", (event, note_id, actor))
 
 
 @app.middleware("http")
-async def security_headers_middleware(request: Request, call_next):
-    response: Response = await call_next(request)
-    response.headers["Referrer-Policy"] = "no-referrer"
-    response.headers["Cache-Control"] = "no-store"
-    response.headers["X-Content-Type-Options"] = "nosniff"
+async def headers(request, call_next):
+    response = await call_next(request)
+    response.headers.update({
+        "Content-Security-Policy": "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+        "Referrer-Policy": "no-referrer", "Cache-Control": "no-store",
+        "X-Robots-Tag": "noindex, nofollow", "X-Content-Type-Options": "nosniff",
+    })
     return response
 
 
-class AuthRequest(BaseModel):
-    email: str = Field(..., min_length=3, max_length=255)
-    password: str = Field(..., min_length=8, max_length=255)
+class Auth(BaseModel):
+    email: str = Field(min_length=3, max_length=255)
+    password: str = Field(min_length=8, max_length=255)
 
 
-class CreateNoteRequest(BaseModel):
-    secret: str = Field(..., min_length=1, max_length=5000)
-    expires_in_minutes: int = Field(default=60, ge=10, le=10080)
+class Note(BaseModel):
+    secret: str = Field(min_length=1, max_length=5000)
+    expires_in_minutes: int = Field(60, ge=10, le=10080)
+    passphrase: str = Field("", max_length=255)
 
 
-class ClassifyRequest(BaseModel):
-    text: str = Field(..., min_length=1, max_length=5000)
+class Reveal(BaseModel):
+    token: str = Field(min_length=10, max_length=100)
+    passphrase: str = Field("", max_length=255)
+
+
+class Text(BaseModel):
+    text: str = Field(min_length=1, max_length=5000)
+
+
+@app.get("/")
+def home():
+    return FileResponse(STATIC / "index.html")
+
+
+@app.get("/n")
+def reveal_page():
+    return FileResponse(STATIC / "reveal.html")
+
+
+@app.get("/static/{name}")
+def static(name: str):
+    if name not in ("app.js", "reveal.js"):
+        raise HTTPException(404)
+    return FileResponse(STATIC / name)
 
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "service": "vaultshare"}
+    with db() as conn:
+        conn.execute("SELECT 1")
+    return {"status": "ok", "database": "ok"}
 
 
-@app.post("/api/auth/register")
-def register(payload: AuthRequest, response: Response):
-    email = payload.email.strip().lower()
-    with get_conn() as conn:
-        with conn.cursor() as cur:
-            cur.execute("SELECT id FROM users WHERE email = %s", (email,))
-            if cur.fetchone():
-                raise HTTPException(status_code=409, detail="Email already registered")
-            cur.execute(
-                "INSERT INTO users (email, password_hash) VALUES (%s, %s) RETURNING id",
-                (email, hash_password(payload.password)),
-            )
-            user_id = cur.fetchone()[0]
-            log_audit(cur, "user_registered", None, user_id)
-        conn.commit()
-
-    response.set_cookie(
-        key=COOKIE_NAME,
-        value=sign_session(user_id),
-        httponly=True,
-        secure=True,
-        samesite="lax",
-        max_age=86400,
-    )
-    return {"id": user_id, "email": email}
+@app.post("/api/auth/register", dependencies=[Depends(limit)])
+def register(body: Auth, response: Response):
+    try:
+        with db() as conn, conn.cursor() as cur:
+            cur.execute("INSERT INTO accounts (email, password_hash) VALUES (%s,%s) RETURNING id",
+                        (body.email.strip().lower(), scrypt(body.password)))
+            uid = cur.fetchone()[0]
+    except psycopg.errors.UniqueViolation:
+        raise HTTPException(409, "Email already registered")
+    return start_session(response, uid)
 
 
-@app.post("/api/auth/login")
-def login(payload: AuthRequest, response: Response):
-    email = payload.email.strip().lower()
-    with get_conn() as conn:
-        with conn.cursor() as cur:
-            cur.execute("SELECT id, password_hash FROM users WHERE email = %s", (email,))
-            row = cur.fetchone()
-            if not row or not verify_password(payload.password, row[1]):
-                raise HTTPException(status_code=401, detail="Invalid credentials")
-            user_id = row[0]
-            log_audit(cur, "user_login", None, user_id)
-        conn.commit()
-
-    response.set_cookie(
-        key=COOKIE_NAME,
-        value=sign_session(user_id),
-        httponly=True,
-        secure=True,
-        samesite="lax",
-        max_age=86400,
-    )
-    return {"id": user_id, "email": email}
+@app.post("/api/auth/login", dependencies=[Depends(limit)])
+def login(body: Auth, response: Response):
+    with db() as conn:
+        row = conn.execute("SELECT id, password_hash FROM accounts WHERE email=%s",
+                           (body.email.strip().lower(),)).fetchone()
+    if not row or not check(body.password, row[1]):
+        raise HTTPException(401, "Invalid credentials")
+    return start_session(response, row[0])
 
 
-@app.post("/api/classify")
-def classify(payload: ClassifyRequest):
-    return classifier.predict(payload.text)
+@app.post("/api/classify", dependencies=[Depends(limit)])
+def classify(body: Text):
+    return classifier.predict(body.text)
 
 
-@app.get("/n/{token}", response_class=HTMLResponse)
-def reveal_page(token: str):
-    return f"""
-    <!doctype html>
-    <html>
-      <head><meta charset="utf-8"><title>VaultShare Reveal</title></head>
-      <body>
-        <h3>One-time secret link</h3>
-        <p>Click Reveal to view this note once. Chat previews will not consume it.</p>
-        <button id="btn">Reveal</button>
-        <pre id="out"></pre>
-        <script>
-          document.getElementById("btn").onclick = async () => {{
-            const res = await fetch("/api/notes/{token}/reveal", {{ method: "POST" }});
-            const data = await res.json();
-            document.getElementById("out").textContent = res.ok ? data.secret : data.detail;
-          }};
-        </script>
-      </body>
-    </html>
-    """
+@app.post("/api/notes", dependencies=[Depends(limit)])
+def create(body: Note, uid: int = Depends(csrf_user)):
+    token, data_key = secrets.token_urlsafe(32), Fernet.generate_key()
+    expires = datetime.now(timezone.utc) + timedelta(minutes=body.expires_in_minutes)
+    with db() as conn, conn.cursor() as cur:
+        cur.execute(
+            "INSERT INTO secret_notes (owner_id, token_hash, ciphertext, wrapped_key, key_id, passphrase_hash, expires_at)"
+            " VALUES (%s,%s,%s,%s,%s,%s,%s) RETURNING id",
+            (uid, hashlib.sha256(token.encode()).hexdigest(), Fernet(data_key).encrypt(body.secret.encode()).decode(),
+             master.encrypt(data_key).decode(), KEY_ID, scrypt(body.passphrase) if body.passphrase else None, expires))
+        audit(cur, "created", cur.fetchone()[0], uid)
+    # The token sits after '#', which browsers never send, so it stays out of server logs.
+    return {"link": f"/n#{token}", "expires_at": expires.isoformat()}
 
 
-@app.post("/api/notes")
-def create_note(
-    request: Request,
-    payload: CreateNoteRequest,
-    vaultshare_session: Optional[str] = Cookie(default=None),
-):
-    check_rate_limit(request, "notes")
-    owner_id = parse_session(vaultshare_session)
-    token = secrets.token_urlsafe(24)
-    token_hash = hashlib.sha256(token.encode()).hexdigest()
-    ciphertext = fernet.encrypt(payload.secret.encode()).decode()
-    expires_at = datetime.now(timezone.utc) + timedelta(minutes=payload.expires_in_minutes)
-    advice = classifier.predict(payload.secret)
-
-    with get_conn() as conn:
-        with conn.cursor() as cur:
-            cur.execute(
-                """
-                INSERT INTO notes (token_hash, ciphertext, expires_at, consumed, owner_id, key_id)
-                VALUES (%s, %s, %s, FALSE, %s, %s)
-                """,
-                (token_hash, ciphertext, expires_at, owner_id, MASTER_KEY_ID),
-            )
-            log_audit(cur, "note_created", token_hash, owner_id)
-        conn.commit()
-
-    return {
-        "token": token,
-        "reveal_url": f"/n/{token}",
-        "reveal_endpoint": f"/api/notes/{token}/reveal",
-        "expires_at": expires_at.isoformat(),
-        "advisory": advice,
-    }
+@app.post("/api/reveal", dependencies=[Depends(limit)])
+def reveal(body: Reveal):
+    secret, error = None, (404, GONE)
+    with db() as conn, conn.cursor() as cur:
+        cur.execute(
+            "SELECT id, ciphertext, wrapped_key, passphrase_hash, failed_attempts FROM secret_notes"
+            " WHERE token_hash=%s AND consumed_at IS NULL AND revoked_at IS NULL AND expires_at > now() FOR UPDATE",
+            (hashlib.sha256(body.token.encode()).hexdigest(),))
+        row = cur.fetchone()
+        if row:
+            note_id, ciphertext, wrapped, phash, failed = row
+            if phash and not check(body.passphrase, phash):
+                error = (403, "Wrong passphrase")
+                cur.execute("UPDATE secret_notes SET failed_attempts=failed_attempts+1,"
+                            " revoked_at=CASE WHEN %s >= 4 THEN now() END WHERE id=%s", (failed, note_id))
+                audit(cur, "wrong_passphrase", note_id)
+            else:
+                secret = Fernet(master.decrypt(wrapped.encode())).decrypt(ciphertext.encode()).decode()
+                cur.execute("UPDATE secret_notes SET consumed_at=now(), ciphertext='', wrapped_key='' WHERE id=%s", (note_id,))
+                audit(cur, "revealed", note_id)
+    if secret is None:
+        raise HTTPException(*error)
+    return {"secret": secret}
 
 
-@app.post("/api/notes/{token}/revoke")
-def revoke_note(
-    token: str,
-    vaultshare_session: Optional[str] = Cookie(default=None),
-):
-    owner_id = parse_session(vaultshare_session)
-    if not owner_id:
-        raise HTTPException(status_code=401, detail="Authentication required")
-    token_hash = hashlib.sha256(token.encode()).hexdigest()
-    now = datetime.now(timezone.utc)
+@app.get("/api/notes")
+def mine(uid: int = Depends(current_user)):
+    with db() as conn:
+        rows = conn.execute(
+            "SELECT id, CASE WHEN revoked_at IS NOT NULL THEN 'revoked' WHEN consumed_at IS NOT NULL THEN 'read'"
+            " WHEN expires_at <= now() THEN 'expired' ELSE 'active' END, expires_at"
+            " FROM secret_notes WHERE owner_id=%s ORDER BY id DESC LIMIT 50", (uid,)).fetchall()
+    return [{"id": i, "status": s, "expires_at": e.isoformat()} for i, s, e in rows]
 
-    with get_conn() as conn:
-        with conn.cursor() as cur:
-            cur.execute(
-                """
-                SELECT owner_id, consumed, revoked_at
-                FROM notes
-                WHERE token_hash = %s
-                FOR UPDATE
-                """,
-                (token_hash,),
-            )
-            row = cur.fetchone()
-            if not row or row[0] != owner_id:
-                raise HTTPException(status_code=404, detail="Note not found")
-            if row[1] or row[2] is not None:
-                raise HTTPException(status_code=400, detail="Note already consumed or revoked")
-            cur.execute(
-                "UPDATE notes SET revoked_at = %s, consumed = TRUE WHERE token_hash = %s",
-                (now, token_hash),
-            )
-            log_audit(cur, "note_revoked", token_hash, owner_id)
-        conn.commit()
 
+@app.post("/api/notes/{note_id}/revoke")
+def revoke(note_id: int, uid: int = Depends(csrf_user)):
+    with db() as conn, conn.cursor() as cur:
+        cur.execute("UPDATE secret_notes SET revoked_at=now(), ciphertext='', wrapped_key=''"
+                    " WHERE id=%s AND owner_id=%s AND consumed_at IS NULL AND revoked_at IS NULL", (note_id, uid))
+        if not cur.rowcount:
+            raise HTTPException(404, "Note not found")
+        audit(cur, "revoked", note_id, uid)
     return {"status": "revoked"}
-
-
-@app.post("/api/notes/{token}/reveal")
-def reveal_note(request: Request, token: str):
-    check_rate_limit(request, "reveal")
-    token_hash = hashlib.sha256(token.encode()).hexdigest()
-    now = datetime.now(timezone.utc)
-
-    with get_conn() as conn:
-        with conn.cursor() as cur:
-            cur.execute(
-                """
-                SELECT ciphertext, expires_at, consumed, revoked_at
-                FROM notes
-                WHERE token_hash = %s
-                FOR UPDATE
-                """,
-                (token_hash,),
-            )
-            row = cur.fetchone()
-            if not row:
-                raise HTTPException(status_code=404, detail="Invalid, expired, or already used link")
-
-            ciphertext, expires_at, consumed, revoked_at = row
-            if consumed or revoked_at is not None or now > expires_at:
-                cur.execute(
-                    "UPDATE notes SET consumed = TRUE WHERE token_hash = %s",
-                    (token_hash,),
-                )
-                log_audit(cur, "note_reveal_rejected", token_hash, None)
-                conn.commit()
-                raise HTTPException(status_code=404, detail="Invalid, expired, or already used link")
-
-            cur.execute(
-                "UPDATE notes SET consumed = TRUE, consumed_at = %s WHERE token_hash = %s",
-                (now, token_hash),
-            )
-            log_audit(cur, "note_revealed", token_hash, None)
-        conn.commit()
-
-    plaintext = fernet.decrypt(ciphertext.encode()).decode()
-    return {"secret": plaintext}

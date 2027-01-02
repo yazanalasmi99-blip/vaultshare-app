@@ -1,0 +1,8 @@
+<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>VaultShare</title>
+<h1>VaultShare</h1>
+<section id="auth"><input id="email" type="email" placeholder="Email"> <input id="password" type="password" placeholder="Password (8+)">
+<button id="login">Login</button> <button id="register">Register</button></section>
+<section id="app" hidden><p><textarea id="secret" rows="5" cols="35" placeholder="Secret note"></textarea></p>
+<p id="advice"></p><p>Minutes <input id="minutes" type="number" value="60" min="10" max="10080">
+<input id="passphrase" type="password" placeholder="Passphrase (optional)"> <button id="create">Create link</button></p>
+<p id="link"></p><h2>My notes</h2><ul id="notes"></ul></section><p id="msg"></p><script src="/static/app.js"></script>

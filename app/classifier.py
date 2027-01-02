@@ -1,68 +1,54 @@
+"""Advisory only. Three classes, trained on synthetic text, compared with a regex baseline."""
+import re
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.linear_model import LogisticRegression
-from sklearn.pipeline import Pipeline
+from sklearn.pipeline import make_pipeline
+
+TRAIN = {
+    "ordinary": ["meeting moved to {} pm", "please review the design notes {}", "buy milk and bread {}",
+                 "the release is on sprint {}", "lunch at noon in room {}", "thanks for the update {}"],
+    "credential": ["password: Qx{}!secret", "api_key=sk_live_{}abcdef", "token ghp_{}ZXCVbnm123",
+                   "postgres://admin:pw{}@db:5432/app", "the wifi pass is Blue{}sky!", "AKIA{}EXAMPLEKEY"],
+    "personal": ["my phone number is 07900{}123", "email me at sara{}@mail.com", "national id 99810{}4567",
+                 "born 12/03/19{} in Irbid", "home address: {} University Street", "IBAN JO94CBJO00100000000{}"],
+}
+TEST = [
+    ("can we talk after the lecture", "ordinary"), ("the report has 14 pages", "ordinary"),
+    ("I forgot to water the plants", "ordinary"), ("version 2.0 ships on Monday", "ordinary"),
+    ("reset your password when you can", "ordinary"),
+    ("pwd = Tiger#2024", "credential"), ("the login code for the server is hunter22", "credential"),
+    ("Authorization: Bearer eyJhbGciOi.abc.def", "credential"), ("mysql://root:toor@localhost/shop", "credential"),
+    ("secret_key=9f8a7b6c5d4e", "credential"),
+    ("call me on +962 79 555 1234", "personal"), ("omar.k@example.org is my address", "personal"),
+    ("my ID number is 2001234567", "personal"), ("I live at 7 Garden Road, Amman", "personal"),
+    ("date of birth: 5 May 2003", "personal"),
+]
+ADVICE = {"ordinary": "No obvious sensitive pattern.",
+          "credential": "Looks like a credential: use a short expiry and a passphrase.",
+          "personal": "Looks like personal data: use a short expiry."}
 
 
-def _build_synthetic_dataset() -> tuple[list[str], list[int]]:
-    texts: list[str] = []
-    labels: list[int] = []
-
-    cred_templates = [
-        "api_key=sk_test_{i}00000000000",
-        "AKIAIOSFODNN7EXAMPLE{i}",
-        "postgres://user:pass{i}@db.internal:5432/app",
-        "Bearer eyJhbGciOiJIUzI1NiJ9.payload{i}.sig",
-        "password: MySecretPass#{i} for staging",
-        "ghp_exampleTokenValue{i}1234567890",
-    ]
-    normal_templates = [
-        "Meeting moved to Thursday at 3 PM room {i}.",
-        "Please review the Q{i} design notes before standup.",
-        "Grocery list: apples, bread, milk, coffee #{i}.",
-        "Thanks for deploying the docs update earlier {i}.",
-        "Lunch at the cafeteria around noon today {i}.",
-        "Drafting the release summary for sprint {i}.",
-    ]
-
-    for i in range(60):
-        for tpl in cred_templates:
-            texts.append(tpl.format(i=i))
-            labels.append(1)
-        for tpl in normal_templates:
-            texts.append(tpl.format(i=i))
-            labels.append(0)
-
-    return texts, labels
+def regex_baseline(text: str) -> str:
+    if re.search(r"(?i)password|pwd|api_key|secret|token|bearer|://\S+:\S+@|AKIA", text):
+        return "credential"
+    if re.search(r"\S+@\S+\.\w+|\+?\d[\d ]{8,}|(?i:address|birth|IBAN)", text):
+        return "personal"
+    return "ordinary"
 
 
 class SensitivityClassifier:
-    def __init__(self) -> None:
-        texts, labels = _build_synthetic_dataset()
-        self.pipeline = Pipeline(
-            [
-                (
-                    "tfidf",
-                    TfidfVectorizer(
-                        analyzer="char_wb",
-                        ngram_range=(3, 5),
-                        min_df=2,
-                        sublinear_tf=True,
-                    ),
-                ),
-                ("clf", LogisticRegression(max_iter=1000)),
-            ]
-        )
-        self.pipeline.fit(texts, labels)
+    def __init__(self):
+        rows = [(t.format(i), label) for label, ts in TRAIN.items() for t in ts for i in range(10, 40)]
+        self.model = make_pipeline(TfidfVectorizer(analyzer="char_wb", ngram_range=(2, 5)),
+                                   LogisticRegression(max_iter=1000))
+        self.model.fit(*zip(*rows))
 
     def predict(self, text: str) -> dict:
-        prob = float(self.pipeline.predict_proba([text])[0][1])
-        is_cred = prob >= 0.5
-        return {
-            "label": "credential" if is_cred else "ordinary",
-            "credential_probability": round(prob, 4),
-            "advisory": (
-                "Looks like a credential. Consider a shorter expiry (e.g. 10-60 minutes)."
-                if is_cred
-                else "No obvious credential pattern detected."
-            ),
-        }
+        label = str(self.model.predict([text])[0])
+        return {"label": label, "advisory": ADVICE[label]}
+
+
+if __name__ == "__main__":
+    c = SensitivityClassifier()
+    for name, fn in (("model", lambda t: c.predict(t)["label"]), ("regex", regex_baseline)):
+        print(name, f"{sum(fn(t) == y for t, y in TEST)}/{len(TEST)}")
